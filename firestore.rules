@@ -1,0 +1,107 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // 0. Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // --- User Rules ---
+    match /users/{userId} {
+      function isValidUser(data) {
+        return data.userId == request.auth.uid &&
+               data.username is string && data.username.size() >= 3 && data.username.size() <= 30 &&
+               data.displayName is string && data.displayName.size() <= 50;
+      }
+
+      allow read: if isSignedIn();
+      allow create: if isOwner(userId) && isValidUser(incoming()) && incoming().createdAt == request.time;
+      allow update: if isOwner(userId) && isValidUser(incoming()) && 
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().updatedAt == request.time &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['username', 'displayName', 'bio', 'photoUrl', 'updatedAt']);
+    }
+
+    // --- Post Rules ---
+    match /posts/{postId} {
+      function isValidPost(data) {
+        return data.authorId == request.auth.uid &&
+               data.content is string && data.content.size() <= 2000 &&
+               data.postId == postId &&
+               isValidId(postId);
+      }
+
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidPost(incoming()) && incoming().createdAt == request.time;
+      allow update: if isSignedIn() && (
+        // Identity: Owner can update content
+        (isOwner(existing().authorId) && 
+         incoming().diff(existing()).affectedKeys().hasOnly(['content', 'imageUrl']) && 
+         isValidPost(incoming())) ||
+        // Action: Like (Atomic Increment)
+        (incoming().diff(existing()).affectedKeys().hasOnly(['likesCount']) && 
+         incoming().likesCount == existing().likesCount + 1)
+      );
+      allow delete: if isOwner(existing().authorId);
+    }
+
+    // --- Shorts Rules ---
+    match /shorts/{shortId} {
+      function isValidShort(data) {
+        return data.authorId == request.auth.uid &&
+               data.videoUrl is string && data.videoUrl.size() <= 500 &&
+               isValidId(shortId);
+      }
+
+      allow read: if isSignedIn();
+      allow create: if isSignedIn() && isValidShort(incoming()) && incoming().createdAt == request.time;
+      allow delete: if isOwner(existing().authorId);
+    }
+
+    // --- Chat Rules ---
+    match /chats/{chatId} {
+      function isParticipant(list) {
+        return request.auth.uid in list;
+      }
+
+      allow read: if isSignedIn() && isParticipant(existing().participants);
+      allow create: if isSignedIn() && isParticipant(incoming().participants) && incoming().participants.size() == 2;
+      allow update: if isSignedIn() && isParticipant(existing().participants) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['lastMessage', 'lastMessageAt']);
+
+      match /messages/{messageId} {
+        function isValidMessage(data) {
+          return data.senderId == request.auth.uid &&
+                 data.chatId == chatId &&
+                 data.text is string && data.text.size() <= 1000;
+        }
+
+        allow read: if isSignedIn() && isParticipant(get(/databases/$(database)/documents/chats/$(chatId)).data.participants);
+        allow create: if isSignedIn() && isValidMessage(incoming()) && incoming().createdAt == request.time &&
+                         isParticipant(get(/databases/$(database)/documents/chats/$(chatId)).data.participants);
+      }
+    }
+  }
+}
